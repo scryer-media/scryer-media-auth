@@ -2,7 +2,7 @@
 //! set, holds no sign-in state, and returns verified facts.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use jsonwebtoken::DecodingKey;
 use tokio::sync::Mutex;
@@ -13,10 +13,13 @@ use crate::error::{Endpoint, Error};
 use crate::http::{HttpTransport, get, parse_client_url};
 use crate::oidc::claims::{GroupsClaim, GroupsClaimName, VerifiedIdentity};
 use crate::oidc::keys::{JWKS_LIMIT, KeySet, SigningAlgorithm};
-use crate::oidc::metadata::{self, DISCOVERY_LIMIT, ProviderMetadata};
-use crate::oidc::token::{self, BackChannelLogout, IdTokenClaims, IdTokenExpectations};
+use crate::oidc::metadata::{self, CredentialKind, DISCOVERY_LIMIT, ProviderMetadata};
+use crate::oidc::token::{
+    self, BackChannelLogout, IdTokenClaims, IdTokenExpectations, IdTokenRules,
+};
 use crate::pkce::RandomSource;
 use crate::secret::Secret;
+use crate::unix;
 
 /// How long a fetched discovery document is used, in seconds.
 pub const METADATA_TTL_SECS: i64 = 60 * 60;
@@ -205,11 +208,27 @@ impl KeyCache {
     }
 }
 
+/// How this client proves itself at the token endpoint.
+enum Credential {
+    Secret(Secret),
+    /// `OidcKeyClient` holds the key and signs.
+    Key,
+}
+
+impl Credential {
+    fn kind(&self) -> CredentialKind {
+        match self {
+            Self::Secret(_) => CredentialKind::Secret,
+            Self::Key => CredentialKind::Key,
+        }
+    }
+}
+
 /// One OpenID Connect provider.
 pub struct OidcProvider {
     issuer: String,
     client_id: String,
-    client_secret: Secret,
+    credential: Credential,
     extra_scopes: Vec<String>,
     groups_claim: GroupsClaimName,
     metadata: Mutex<MetadataCache>,
@@ -227,21 +246,63 @@ impl std::fmt::Debug for OidcProvider {
 
 impl OidcProvider {
     pub fn new(settings: ProviderSettings) -> Result<Self, Error> {
-        metadata::parse_issuer(&settings.issuer)?;
-        for scope in &settings.extra_scopes {
+        let provider = Self::with_credential(
+            &settings.issuer,
+            &settings.client_id,
+            Credential::Secret(settings.client_secret),
+            settings.extra_scopes,
+            settings.groups_claim,
+        )?;
+        if let Credential::Secret(secret) = &provider.credential {
+            client::validate_client_secret(secret)?;
+        }
+        Ok(provider)
+    }
+
+    /// The provider for a client that proves itself with a key.
+    pub(super) fn with_key(
+        issuer: &str,
+        client_id: &str,
+        extra_scopes: Vec<String>,
+        groups_claim: GroupsClaimName,
+    ) -> Result<Self, Error> {
+        Self::with_credential(
+            issuer,
+            client_id,
+            Credential::Key,
+            extra_scopes,
+            groups_claim,
+        )
+    }
+
+    fn with_credential(
+        issuer: &str,
+        client_id: &str,
+        credential: Credential,
+        extra_scopes: Vec<String>,
+        groups_claim: GroupsClaimName,
+    ) -> Result<Self, Error> {
+        metadata::parse_issuer(issuer)?;
+        for scope in &extra_scopes {
             client::validate_scope(scope)?;
         }
-        let client_id = client::parse_client_id(&settings.client_id)?;
-        client::validate_client_secret(&settings.client_secret)?;
         Ok(Self {
-            issuer: settings.issuer.trim().to_string(),
-            client_id,
-            client_secret: settings.client_secret,
-            extra_scopes: settings.extra_scopes,
-            groups_claim: settings.groups_claim,
+            issuer: issuer.trim().to_string(),
+            client_id: client::parse_client_id(client_id)?,
+            credential,
+            extra_scopes,
+            groups_claim,
             metadata: Mutex::new(MetadataCache::default()),
             keys: Mutex::new(KeyCache::default()),
         })
+    }
+
+    pub(super) fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub(super) fn extra_scopes(&self) -> &[String] {
+        &self.extra_scopes
     }
 
     /// The provider's metadata, from the cache while it is fresh. Concurrent
@@ -324,8 +385,13 @@ impl OidcProvider {
     }
 
     /// This client with the callback address of one sign-in.
-    fn client(&self, redirect_uri: &str) -> Result<ClientConfig, Error> {
-        ClientConfig::confidential(&self.client_id, self.client_secret.clone(), redirect_uri)
+    pub(super) fn client(&self, redirect_uri: &str) -> Result<ClientConfig, Error> {
+        match &self.credential {
+            Credential::Secret(secret) => {
+                ClientConfig::confidential(&self.client_id, secret.clone(), redirect_uri)
+            }
+            Credential::Key => ClientConfig::public(&self.client_id, redirect_uri),
+        }
     }
 
     /// Starts a sign-in: the authorization code request with PKCE S256,
@@ -336,6 +402,26 @@ impl OidcProvider {
         http: &dyn HttpTransport,
         redirect_uri: &str,
         options: SignInOptions,
+        random: &dyn RandomSource,
+        now: SystemTime,
+    ) -> Result<SignInStart, Error> {
+        self.start_with_scopes(
+            http,
+            redirect_uri,
+            options,
+            |metadata| self.scopes(metadata),
+            random,
+            now,
+        )
+        .await
+    }
+
+    pub(super) async fn start_with_scopes(
+        &self,
+        http: &dyn HttpTransport,
+        redirect_uri: &str,
+        options: SignInOptions,
+        scopes: impl FnOnce(&ProviderMetadata) -> Vec<String>,
         random: &dyn RandomSource,
         now: SystemTime,
     ) -> Result<SignInStart, Error> {
@@ -353,7 +439,7 @@ impl OidcProvider {
         let start = client::authorization_url(
             &metadata.authorization_server(),
             &client,
-            &self.scopes(&metadata),
+            &scopes(&metadata),
             &extra,
             random,
         )?;
@@ -425,6 +511,16 @@ impl OidcProvider {
         http: &dyn HttpTransport,
         id_token: &str,
         expected: &IdTokenExpectations<'_>,
+        now: SystemTime,
+    ) -> Result<IdTokenClaims, Error> {
+        self.verify(http, id_token, &expected.into(), now).await
+    }
+
+    pub(super) async fn verify(
+        &self,
+        http: &dyn HttpTransport,
+        id_token: &str,
+        expected: &IdTokenRules<'_>,
         now: SystemTime,
     ) -> Result<IdTokenClaims, Error> {
         let metadata = self.metadata(http, now).await?;
@@ -508,7 +604,11 @@ impl OidcProvider {
                 status: response.status,
             });
         }
-        metadata::parse_metadata(&self.issuer, &response.json_object(Endpoint::Discovery)?)
+        metadata::parse_metadata(
+            &self.issuer,
+            &response.json_object(Endpoint::Discovery)?,
+            self.credential.kind(),
+        )
     }
 
     /// Fetches the key set into `cache`. The attempt is recorded only once
@@ -555,9 +655,44 @@ impl OidcProvider {
         KeySet::parse(&response.body)
     }
 
-    /// The keys a token may be checked against. A set past its lifetime is
-    /// refetched; while that fails it is still used, up to
-    /// `JWKS_MAX_STALE_SECS` after its fetch. An unknown key fetches the
+    /// The provider's metadata, once a key set is held too.
+    pub(super) async fn metadata_and_keys(
+        &self,
+        http: &dyn HttpTransport,
+        now: SystemTime,
+    ) -> Result<Arc<ProviderMetadata>, Error> {
+        let metadata = self.metadata(http, now).await?;
+        let mut cache = self.keys.lock().await;
+        self.current_keys(http, &metadata.jwks_uri, unix(now), &mut cache)
+            .await?;
+        Ok(metadata)
+    }
+
+    /// The key set in use. A set past its lifetime is refetched; while that
+    /// fails it is still used, up to `JWKS_MAX_STALE_SECS` after its fetch.
+    async fn current_keys(
+        &self,
+        http: &dyn HttpTransport,
+        jwks_uri: &Url,
+        now: i64,
+        cache: &mut KeyCache,
+    ) -> Result<Arc<KeySet>, Error> {
+        if let Some(set) = cache.held(jwks_uri, now, JWKS_TTL_SECS) {
+            return Ok(set);
+        }
+        let stale = cache.held(jwks_uri, now, JWKS_MAX_STALE_SECS);
+        if backing_off(cache.failed_at, now) {
+            return stale.ok_or(Error::ProviderUnavailable {
+                endpoint: Endpoint::Jwks,
+            });
+        }
+        match self.fetch_keys(http, jwks_uri, now, cache).await {
+            Ok(set) => Ok(set),
+            Err(error) => stale.ok_or(error),
+        }
+    }
+
+    /// The keys a token may be checked against. An unknown key fetches the
     /// set again at most once per `JWKS_MIN_REFRESH_SECS`, so a stream of
     /// bad tokens cannot hammer the provider. Concurrent callers share one
     /// fetch.
@@ -572,22 +707,7 @@ impl OidcProvider {
         let now = unix(now);
         let jwks_uri = &metadata.jwks_uri;
         let mut cache = self.keys.lock().await;
-        let current = match cache.held(jwks_uri, now, JWKS_TTL_SECS) {
-            Some(set) => set,
-            None => {
-                let stale = cache.held(jwks_uri, now, JWKS_MAX_STALE_SECS);
-                if backing_off(cache.failed_at, now) {
-                    stale.ok_or(Error::ProviderUnavailable {
-                        endpoint: Endpoint::Jwks,
-                    })?
-                } else {
-                    match self.fetch_keys(http, jwks_uri, now, &mut cache).await {
-                        Ok(set) => set,
-                        Err(error) => stale.ok_or(error)?,
-                    }
-                }
-            }
-        };
+        let current = self.current_keys(http, jwks_uri, now, &mut cache).await?;
         let candidates = current.candidates(kid, alg);
         if !candidates.is_empty() {
             return Ok(candidates);
@@ -643,10 +763,4 @@ impl OidcProvider {
             _ => Err(Error::UserInfoSubjectMismatch),
         }
     }
-}
-
-fn unix(now: SystemTime) -> i64 {
-    now.duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
-        i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-    })
 }

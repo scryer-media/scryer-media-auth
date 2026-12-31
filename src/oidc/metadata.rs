@@ -26,6 +26,9 @@ pub struct ProviderMetadata {
     pub token_endpoint: Url,
     pub jwks_uri: Url,
     pub userinfo_endpoint: Option<Url>,
+    /// Where a client with a key revokes its tokens (RFC 7009). Read for such
+    /// a client only.
+    pub revocation_endpoint: Option<Url>,
     /// Where RP-initiated logout goes, when the provider offers it.
     pub end_session_endpoint: Option<Url>,
     /// `None` when the provider does not list its scopes.
@@ -91,9 +94,17 @@ pub fn issuers_match(configured: &str, reported: &str) -> bool {
         || reported.strip_suffix('/') == Some(configured)
 }
 
+/// How this client proves itself, which decides what the provider must offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CredentialKind {
+    Secret,
+    Key,
+}
+
 pub(crate) fn parse_metadata(
     configured_issuer: &str,
     body: &Object,
+    credential: CredentialKind,
 ) -> Result<ProviderMetadata, Error> {
     let issuer = required_string(body, DiscoveryField::Issuer)?;
     if !issuers_match(configured_issuer, issuer) {
@@ -106,6 +117,10 @@ pub(crate) fn parse_metadata(
     let jwks_uri = required_url(body, DiscoveryField::JwksUri, rule)?;
     let userinfo_endpoint = optional_url(body, DiscoveryField::UserinfoEndpoint, rule)?;
 
+    let revocation_endpoint = match credential {
+        CredentialKind::Secret => None,
+        CredentialKind::Key => optional_url(body, DiscoveryField::RevocationEndpoint, rule)?,
+    };
     let end_session_endpoint = optional_url(body, DiscoveryField::EndSessionEndpoint, rule)?;
 
     let response_types = required_string_list(body, DiscoveryField::ResponseTypesSupported)?;
@@ -155,21 +170,24 @@ pub(crate) fn parse_metadata(
 
     // Discovery 1.0: the default when the list is absent is
     // client_secret_basic.
-    let token_endpoint_auth_method =
-        match string_list(body, DiscoveryField::TokenEndpointAuthMethodsSupported)? {
-            None => ClientAuthMethod::ClientSecretBasic,
-            Some(methods) => {
-                if methods.iter().any(|m| m == "client_secret_basic") {
-                    ClientAuthMethod::ClientSecretBasic
-                } else if methods.iter().any(|m| m == "client_secret_post") {
-                    ClientAuthMethod::ClientSecretPost
-                } else {
-                    return Err(Error::DiscoveryUnsupported {
-                        feature: DiscoveryFeature::ClientAuthentication,
-                    });
-                }
-            }
-        };
+    let methods = string_list(body, DiscoveryField::TokenEndpointAuthMethodsSupported)?;
+    let usable: &[ClientAuthMethod] = match credential {
+        CredentialKind::Secret => &[
+            ClientAuthMethod::ClientSecretBasic,
+            ClientAuthMethod::ClientSecretPost,
+        ],
+        CredentialKind::Key => &[ClientAuthMethod::PrivateKeyJwt],
+    };
+    let token_endpoint_auth_method = usable
+        .iter()
+        .copied()
+        .find(|usable| match &methods {
+            None => *usable == ClientAuthMethod::ClientSecretBasic,
+            Some(methods) => methods.iter().any(|method| method == usable.as_str()),
+        })
+        .ok_or(Error::DiscoveryUnsupported {
+            feature: DiscoveryFeature::ClientAuthentication,
+        })?;
 
     Ok(ProviderMetadata {
         issuer: issuer.to_string(),
@@ -177,6 +195,7 @@ pub(crate) fn parse_metadata(
         token_endpoint,
         jwks_uri,
         userinfo_endpoint,
+        revocation_endpoint,
         end_session_endpoint,
         scopes_supported: string_list(body, DiscoveryField::ScopesSupported)?,
         signing_algorithms,
@@ -203,6 +222,10 @@ impl From<BadField> for Error {
 mod tests {
     use super::*;
 
+    fn parse_with_secret(issuer: &str, body: &Object) -> Result<ProviderMetadata, Error> {
+        parse_metadata(issuer, body, CredentialKind::Secret)
+    }
+
     fn document() -> Object {
         serde_json::json!({
             "issuer": "https://idp.example.com/app/",
@@ -221,7 +244,7 @@ mod tests {
 
     #[test]
     fn a_complete_document_parses_with_defaults() {
-        let metadata = parse_metadata("https://idp.example.com/app", &document()).unwrap();
+        let metadata = parse_with_secret("https://idp.example.com/app", &document()).unwrap();
         assert_eq!(metadata.issuer, "https://idp.example.com/app/");
         assert_eq!(
             metadata.token_endpoint.host_str(),
@@ -254,7 +277,7 @@ mod tests {
         assert!(!issuers_match("https://a.example/x", "https://A.example/x"));
         assert!(!issuers_match("https://a.example/x", "https://a.example/y"));
         assert_eq!(
-            parse_metadata("https://idp.example.com/other", &document()).unwrap_err(),
+            parse_with_secret("https://idp.example.com/other", &document()).unwrap_err(),
             Error::DiscoveryIssuerMismatch
         );
     }
@@ -294,7 +317,7 @@ mod tests {
         );
         doc.insert("backchannel_logout_supported".into(), true.into());
         doc.insert("backchannel_logout_session_supported".into(), true.into());
-        let metadata = parse_metadata("https://idp.example.com/app/", &doc).unwrap();
+        let metadata = parse_with_secret("https://idp.example.com/app/", &doc).unwrap();
         assert_eq!(
             metadata.end_session_endpoint.unwrap().as_str(),
             "https://idp.example.com/logout"
@@ -309,7 +332,7 @@ mod tests {
             let mut doc = document();
             edit(&mut doc);
             assert_eq!(
-                parse_metadata("https://idp.example.com/app/", &doc).unwrap_err(),
+                parse_with_secret("https://idp.example.com/app/", &doc).unwrap_err(),
                 expected
             );
         };
@@ -418,10 +441,53 @@ mod tests {
             serde_json::json!(["private_key_jwt", "client_secret_post"]),
         );
         assert_eq!(
-            parse_metadata("https://idp.example.com/app/", &doc)
+            parse_with_secret("https://idp.example.com/app/", &doc)
                 .unwrap()
                 .token_endpoint_auth_method,
             ClientAuthMethod::ClientSecretPost
+        );
+    }
+
+    #[test]
+    fn a_client_with_a_key_needs_private_key_jwt() {
+        let parse =
+            |doc: &Object| parse_metadata("https://idp.example.com/app/", doc, CredentialKind::Key);
+        let unsupported = Error::DiscoveryUnsupported {
+            feature: DiscoveryFeature::ClientAuthentication,
+        };
+        let mut doc = document();
+        assert_eq!(parse(&doc).unwrap_err(), unsupported);
+        doc.insert(
+            "token_endpoint_auth_methods_supported".into(),
+            serde_json::json!(["client_secret_basic", "client_secret_post"]),
+        );
+        assert_eq!(parse(&doc).unwrap_err(), unsupported);
+
+        doc.insert(
+            "token_endpoint_auth_methods_supported".into(),
+            serde_json::json!(["client_secret_basic", "private_key_jwt"]),
+        );
+        let metadata = parse(&doc).unwrap();
+        assert_eq!(
+            metadata.token_endpoint_auth_method,
+            ClientAuthMethod::PrivateKeyJwt
+        );
+        assert_eq!(metadata.revocation_endpoint, None);
+
+        doc.insert("revocation_endpoint".into(), "/revoke".into());
+        assert_eq!(
+            parse(&doc).unwrap_err(),
+            Error::DiscoveryInvalid {
+                field: DiscoveryField::RevocationEndpoint,
+            }
+        );
+        // A client with a secret does not use the address, so a bad one does
+        // not stop it.
+        assert_eq!(
+            parse_with_secret("https://idp.example.com/app/", &doc)
+                .unwrap()
+                .revocation_endpoint,
+            None
         );
     }
 }

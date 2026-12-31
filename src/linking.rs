@@ -12,9 +12,7 @@
 
 use url::Url;
 
-use crate::client::{
-    self, AuthorizationServer, ClientAuthMethod, ClientConfig, Refusal, TokenResponse,
-};
+use crate::client::{self, AuthorizationServer, ClientAuthMethod, ClientConfig, TokenResponse};
 use crate::document::{
     BadField, flag, optional_url, required_string, required_string_list, required_url, string_list,
 };
@@ -373,25 +371,7 @@ pub async fn revoke(
     if response.status == 200 {
         return Ok(());
     }
-    if matches!(response.status, 400 | 401)
-        && let Some(Refusal { error, description }) =
-            client::read_refusal(&response, Endpoint::Revocation)
-    {
-        return Err(match ProviderErrorCode::from_protocol(&error) {
-            ProviderErrorCode::InvalidClient => Error::ClientRejected {
-                endpoint: Endpoint::Revocation,
-            },
-            code => Error::RevocationRefused {
-                code,
-                status: response.status,
-                description,
-            },
-        });
-    }
-    Err(Error::ProviderHttpStatus {
-        endpoint: Endpoint::Revocation,
-        status: response.status,
-    })
+    Err(client::revocation_refusal(&response))
 }
 
 #[cfg(test)]
