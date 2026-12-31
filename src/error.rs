@@ -49,6 +49,11 @@ reasons! {
     ClientIdInvalid => "OAUTH_CLIENT_ID_INVALID",
     /// The client secret is empty.
     ClientSecretInvalid => "OAUTH_CLIENT_SECRET_INVALID",
+    /// The client's private key is not a readable PKCS#8 PEM key, or could
+    /// not sign.
+    ClientKeyInvalid => "OAUTH_CLIENT_KEY_INVALID",
+    /// The client's private key is not an Ed25519 key.
+    ClientKeyUnsupported => "OAUTH_CLIENT_KEY_UNSUPPORTED",
     /// The callback address is not an absolute `http` or `https` URL without
     /// credentials or fragment.
     RedirectUriInvalid => "OAUTH_REDIRECT_URI_INVALID",
@@ -418,7 +423,7 @@ impl DiscoveryFeature {
             Self::AuthorizationCodeGrant => "the authorization code grant",
             Self::PkceS256 => "PKCE with S256",
             Self::SigningAlgorithm => "an allowed ID token signing algorithm",
-            Self::ClientAuthentication => "client_secret_basic or client_secret_post",
+            Self::ClientAuthentication => "this client's authentication method",
         }
     }
 }
@@ -493,6 +498,10 @@ pub enum Error {
     ClientIdInvalid,
     #[error("the client secret is empty")]
     ClientSecretInvalid,
+    #[error("the client's private key could not be read or used")]
+    ClientKeyInvalid,
+    #[error("the client's private key is not an Ed25519 key")]
+    ClientKeyUnsupported,
     #[error("the callback address is invalid")]
     RedirectUriInvalid,
     #[error("an extra scope is not a valid scope")]
@@ -643,6 +652,8 @@ impl Error {
             Self::IssuerInvalid => Reason::IssuerInvalid,
             Self::ClientIdInvalid => Reason::ClientIdInvalid,
             Self::ClientSecretInvalid => Reason::ClientSecretInvalid,
+            Self::ClientKeyInvalid => Reason::ClientKeyInvalid,
+            Self::ClientKeyUnsupported => Reason::ClientKeyUnsupported,
             Self::RedirectUriInvalid => Reason::RedirectUriInvalid,
             Self::ScopeInvalid => Reason::ScopeInvalid,
             Self::EndpointInvalid => Reason::EndpointInvalid,
@@ -743,6 +754,8 @@ impl Error {
             Self::IssuerInvalid
             | Self::ClientIdInvalid
             | Self::ClientSecretInvalid
+            | Self::ClientKeyInvalid
+            | Self::ClientKeyUnsupported
             | Self::RedirectUriInvalid
             | Self::ScopeInvalid
             | Self::EndpointInvalid

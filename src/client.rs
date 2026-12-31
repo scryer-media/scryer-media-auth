@@ -11,6 +11,7 @@ use std::fmt;
 
 use url::Url;
 
+use crate::client_key::ASSERTION_TYPE;
 use crate::error::{Endpoint, Error, ProviderErrorCode, sanitize_description};
 use crate::http::{HttpResponse, HttpTransport, parse_client_url, post_form};
 use crate::pkce::{self, RandomSource};
@@ -35,6 +36,10 @@ pub enum ClientAuthMethod {
     ClientSecretPost,
     /// A public client: the id in the request body, and no secret.
     None,
+    /// A JWT signed with the client's key (RFC 7523). `oidc::OidcKeyClient`
+    /// uses it; `exchange_code` and `refresh` hold no key and refuse it with
+    /// `Error::ClientKeyInvalid`.
+    PrivateKeyJwt,
 }
 
 impl ClientAuthMethod {
@@ -43,6 +48,7 @@ impl ClientAuthMethod {
             Self::ClientSecretBasic => "client_secret_basic",
             Self::ClientSecretPost => "client_secret_post",
             Self::None => "none",
+            Self::PrivateKeyJwt => "private_key_jwt",
         }
     }
 }
@@ -324,14 +330,22 @@ pub async fn exchange_code(
         http,
         server,
         client,
-        vec![
-            ("grant_type", "authorization_code"),
-            ("code", code.expose()),
-            ("redirect_uri", client.redirect_uri.as_str()),
-            ("code_verifier", code_verifier.expose()),
-        ],
+        code_grant(client, code, code_verifier),
     )
     .await
+}
+
+fn code_grant<'a>(
+    client: &'a ClientConfig,
+    code: &'a Secret,
+    code_verifier: &'a Secret,
+) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("grant_type", "authorization_code"),
+        ("code", code.expose()),
+        ("redirect_uri", client.redirect_uri.as_str()),
+        ("code_verifier", code_verifier.expose()),
+    ]
 }
 
 /// Trades `refresh_token` for a new access token (RFC 6749 section 6). An
@@ -343,16 +357,73 @@ pub async fn refresh(
     client: &ClientConfig,
     refresh_token: &Secret,
 ) -> Result<TokenResponse, Error> {
-    request_tokens(
+    request_tokens(http, server, client, refresh_grant(refresh_token)).await
+}
+
+fn refresh_grant(refresh_token: &Secret) -> Vec<(&str, &str)> {
+    vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token.expose()),
+    ]
+}
+
+/// A token response read for its ID token. It has no access token to ask for:
+/// a provider may leave it out, and one that is sent is dropped.
+#[derive(Debug)]
+pub(crate) struct IdTokenResponse {
+    pub id_token: Secret,
+    pub refresh_token: Option<Secret>,
+    pub expires_in: Option<u64>,
+}
+
+/// `exchange_code` for a client that proves itself with `assertion`.
+pub(crate) async fn exchange_code_with_key(
+    http: &dyn HttpTransport,
+    server: &AuthorizationServer,
+    client: &ClientConfig,
+    assertion: &Secret,
+    code: &Secret,
+    code_verifier: &Secret,
+) -> Result<IdTokenResponse, Error> {
+    request_id_token(
         http,
         server,
-        client,
-        vec![
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token.expose()),
-        ],
+        assertion,
+        code_grant(client, code, code_verifier),
     )
     .await
+}
+
+/// `refresh` for a client that proves itself with `assertion`.
+pub(crate) async fn refresh_with_key(
+    http: &dyn HttpTransport,
+    server: &AuthorizationServer,
+    assertion: &Secret,
+    refresh_token: &Secret,
+) -> Result<IdTokenResponse, Error> {
+    request_id_token(http, server, assertion, refresh_grant(refresh_token)).await
+}
+
+async fn request_id_token<'a>(
+    http: &dyn HttpTransport,
+    server: &AuthorizationServer,
+    assertion: &'a Secret,
+    mut form: Vec<(&'a str, &'a str)>,
+) -> Result<IdTokenResponse, Error> {
+    form.push(("client_assertion_type", ASSERTION_TYPE));
+    form.push(("client_assertion", assertion.expose()));
+    let mut body = send_grant(http, server, &form, None).await?;
+    let mut token = |name: &str| match body.remove(name) {
+        Some(serde_json::Value::String(token)) if !token.is_empty() => Some(Secret::new(token)),
+        _ => None,
+    };
+    let id_token = token("id_token").ok_or(Error::TokenResponseInvalid)?;
+    let refresh_token = token("refresh_token");
+    Ok(IdTokenResponse {
+        id_token,
+        refresh_token,
+        expires_in: body.get("expires_in").and_then(serde_json::Value::as_u64),
+    })
 }
 
 /// Sends one grant with the client's credentials and reads the answer.
@@ -379,13 +450,25 @@ async fn request_tokens<'a>(
             form.push(("client_id", &client.client_id));
             None
         }
+        ClientAuthMethod::PrivateKeyJwt => return Err(Error::ClientKeyInvalid),
     };
+    parse_token_response(send_grant(http, server, &form, basic).await?)
+}
+
+/// Sends one grant to the token endpoint and returns the object it answers
+/// with, or its refusal.
+async fn send_grant(
+    http: &dyn HttpTransport,
+    server: &AuthorizationServer,
+    form: &[(&str, &str)],
+    basic: Option<(&str, &Secret)>,
+) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
     let response = post_form(
         http,
         &server.token_endpoint,
         Endpoint::Token,
         TOKEN_RESPONSE_LIMIT,
-        &form,
+        form,
         basic,
     )
     .await?;
@@ -406,7 +489,7 @@ async fn request_tokens<'a>(
         });
     }
 
-    parse_token_response(response.json_object(Endpoint::Token)?)
+    response.json_object(Endpoint::Token)
 }
 
 /// An OAuth 2 error body (RFC 6749 section 5.2).
@@ -424,6 +507,28 @@ pub(crate) fn read_refusal(response: &HttpResponse, endpoint: Endpoint) -> Optio
             .and_then(serde_json::Value::as_str),
     );
     Some(Refusal { error, description })
+}
+
+/// The error a revocation answer that is no success stands for.
+pub(crate) fn revocation_refusal(response: &HttpResponse) -> Error {
+    if matches!(response.status, 400 | 401)
+        && let Some(Refusal { error, description }) = read_refusal(response, Endpoint::Revocation)
+    {
+        return match ProviderErrorCode::from_protocol(&error) {
+            ProviderErrorCode::InvalidClient => Error::ClientRejected {
+                endpoint: Endpoint::Revocation,
+            },
+            code => Error::RevocationRefused {
+                code,
+                status: response.status,
+                description,
+            },
+        };
+    }
+    Error::ProviderHttpStatus {
+        endpoint: Endpoint::Revocation,
+        status: response.status,
+    }
 }
 
 fn parse_token_response(

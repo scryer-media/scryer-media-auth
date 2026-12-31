@@ -235,6 +235,35 @@ pub struct IdTokenExpectations<'a> {
     pub min_auth_time: Option<i64>,
 }
 
+/// `IdTokenExpectations` for any of this crate's uses of an ID token.
+pub(crate) struct IdTokenRules<'a> {
+    pub nonce: NonceRule<'a>,
+    pub access_token: Option<&'a Secret>,
+    pub max_age: Option<u64>,
+    pub min_auth_time: Option<i64>,
+}
+
+/// What the `nonce` claim must be.
+pub(crate) enum NonceRule<'a> {
+    /// Present and this value: the token answers an authorization request.
+    Required(&'a Secret),
+    /// Absent, or this value: the token renews a sign-in (OpenID Connect Core
+    /// 1.0 section 12.2). Any `nonce` is refused when the first one is not
+    /// known.
+    SameIfPresent(Option<&'a Secret>),
+}
+
+impl<'a> From<&IdTokenExpectations<'a>> for IdTokenRules<'a> {
+    fn from(expected: &IdTokenExpectations<'a>) -> Self {
+        Self {
+            nonce: NonceRule::Required(expected.nonce),
+            access_token: expected.access_token,
+            max_age: expected.max_age,
+            min_auth_time: expected.min_auth_time,
+        }
+    }
+}
+
 /// A verified ID token's claims.
 #[derive(Clone)]
 pub struct IdTokenClaims {
@@ -271,7 +300,7 @@ pub(crate) fn check_id_token(
     claims: Object,
     issuer: &str,
     client_id: &str,
-    expected: &IdTokenExpectations<'_>,
+    expected: &IdTokenRules<'_>,
     now: i64,
 ) -> Result<IdTokenClaims, Error> {
     // An ID token is untyped or a plain JWT; any other type is another
@@ -298,15 +327,20 @@ pub(crate) fn check_id_token(
         claim: TokenClaim::Sub,
     })?;
 
-    match claims.get("nonce") {
-        None => {
+    let nonce = match expected.nonce {
+        NonceRule::Required(nonce) => Some(nonce),
+        NonceRule::SameIfPresent(nonce) => nonce,
+    };
+    match (claims.get("nonce"), &expected.nonce) {
+        (None, NonceRule::Required(_)) => {
             return Err(Error::TokenClaimMissing {
                 claim: TokenClaim::Nonce,
             });
         }
-        Some(serde_json::Value::String(nonce))
-            if !expected.nonce.is_empty() && expected.nonce.matches(nonce) => {}
-        Some(_) => return Err(Error::NonceMismatch),
+        (None, NonceRule::SameIfPresent(_)) => {}
+        (Some(serde_json::Value::String(found)), _)
+            if nonce.is_some_and(|nonce| !nonce.is_empty() && nonce.matches(found)) => {}
+        (Some(_), _) => return Err(Error::NonceMismatch),
     }
 
     if let Some(at_hash) = claims.get("at_hash") {
