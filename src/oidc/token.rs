@@ -6,11 +6,10 @@ use std::collections::HashSet;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jsonwebtoken::DecodingKey;
 
 pub(crate) use crate::document::Object;
 use crate::error::{Error, TokenClaim};
-use crate::oidc::keys::SigningAlgorithm;
+use crate::oidc::keys::{PublicKey, SigningAlgorithm};
 use crate::secret::Secret;
 
 /// The clock difference allowed between this client and the provider, in seconds.
@@ -21,6 +20,8 @@ pub const MAX_TOKEN_LEN: usize = 1024 * 1024;
 const MAX_SUBJECT_LEN: usize = 255;
 /// The longest `sid` or `jti` accepted.
 const MAX_IDENTIFIER_LEN: usize = 512;
+/// The length of an ML-DSA-65 signature (FIPS 204 table 2).
+const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 
 /// The parts of a JWS header this client reads.
 #[derive(Debug)]
@@ -71,29 +72,17 @@ pub(crate) fn read_header(token: &str, allowed: &[SigningAlgorithm]) -> Result<H
 /// clock it passes in.
 pub(crate) fn verify_signature(
     token: &str,
-    keys: &[DecodingKey],
+    keys: &[PublicKey],
     alg: SigningAlgorithm,
 ) -> Result<Object, Error> {
-    let mut validation = jsonwebtoken::Validation::new(alg.jwt());
-    validation.required_spec_claims = HashSet::new();
-    validation.validate_exp = false;
-    validation.validate_nbf = false;
-    validation.validate_aud = false;
     let mut outcome = Err(Error::KeyUnknown);
     for key in keys {
-        outcome = jsonwebtoken::decode::<serde_json::Value>(token, key, &validation)
-            .map(|data| data.claims)
-            .map_err(|error| {
-                use jsonwebtoken::errors::ErrorKind;
-                match error.kind() {
-                    ErrorKind::InvalidToken
-                    | ErrorKind::Base64(_)
-                    | ErrorKind::Json(_)
-                    | ErrorKind::Utf8(_) => Error::TokenMalformed,
-                    ErrorKind::InvalidAlgorithm => Error::TokenAlgorithmRejected,
-                    _ => Error::TokenSignatureInvalid,
-                }
-            });
+        outcome = match (key, alg.jwt()) {
+            (PublicKey::Jwt(key), Some(alg)) => check_jwt_signature(token, key, alg),
+            (PublicKey::MlDsa65(key), None) => check_ml_dsa_signature(token, key),
+            // A key never checks a token of another algorithm.
+            _ => Err(Error::TokenSignatureInvalid),
+        };
         if !matches!(outcome, Err(Error::TokenSignatureInvalid)) {
             break;
         }
@@ -107,6 +96,48 @@ pub(crate) fn verify_signature(
         .and_then(|segment| URL_SAFE_NO_PAD.decode(segment).ok())
         .ok_or(Error::TokenMalformed)?;
     parse_strict_object(&payload).ok_or(Error::TokenMalformed)
+}
+
+fn check_jwt_signature(
+    token: &str,
+    key: &jsonwebtoken::DecodingKey,
+    alg: jsonwebtoken::Algorithm,
+) -> Result<(), Error> {
+    let mut validation = jsonwebtoken::Validation::new(alg);
+    validation.required_spec_claims = HashSet::new();
+    validation.validate_exp = false;
+    validation.validate_nbf = false;
+    validation.validate_aud = false;
+    jsonwebtoken::decode::<serde_json::Value>(token, key, &validation)
+        .map(|_| ())
+        .map_err(|error| {
+            use jsonwebtoken::errors::ErrorKind;
+            match error.kind() {
+                ErrorKind::InvalidToken
+                | ErrorKind::Base64(_)
+                | ErrorKind::Json(_)
+                | ErrorKind::Utf8(_) => Error::TokenMalformed,
+                ErrorKind::InvalidAlgorithm => Error::TokenAlgorithmRejected,
+                _ => Error::TokenSignatureInvalid,
+            }
+        })
+}
+
+/// Pure ML-DSA-65 with an empty context over the JWS signing input
+/// (RFC 9964).
+fn check_ml_dsa_signature(
+    token: &str,
+    key: &aws_lc_rs::signature::ParsedPublicKey,
+) -> Result<(), Error> {
+    let (signing_input, signature) = token.rsplit_once('.').ok_or(Error::TokenMalformed)?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(signature)
+        .map_err(|_| Error::TokenMalformed)?;
+    if signature.len() != ML_DSA_65_SIGNATURE_LEN {
+        return Err(Error::TokenSignatureInvalid);
+    }
+    key.verify_sig(signing_input.as_bytes(), &signature)
+        .map_err(|_| Error::TokenSignatureInvalid)
 }
 
 /// Parses a JSON object, refusing one that repeats a member name, so a
@@ -225,7 +256,8 @@ pub(crate) fn check_registered(
 pub struct IdTokenExpectations<'a> {
     /// The `nonce` sent in the authorization request.
     pub nonce: &'a Secret,
-    /// The access token from the same response, for `at_hash`.
+    /// The access token from the same response, for `at_hash`. Not compared
+    /// when the ID token is signed with ML-DSA-65, which has no defined hash.
     pub access_token: Option<&'a Secret>,
     /// The `max_age` sent in the authorization request, if any.
     pub max_age: Option<u64>,
@@ -313,9 +345,12 @@ pub(crate) fn check_id_token(
         let at_hash = at_hash.as_str().ok_or(Error::TokenClaimInvalid {
             claim: TokenClaim::AtHash,
         })?;
+        // No specification names the hash behind `at_hash` for ML-DSA-65, so
+        // there is nothing to compare the value of such a token with.
         if let Some(access_token) = expected.access_token
+            && let Some(hash) = header.alg.token_hash()
             && !crate::secret::constant_time_eq(
-                token_hash(header.alg, access_token.expose()).as_bytes(),
+                token_hash(hash, access_token.expose()).as_bytes(),
                 at_hash.as_bytes(),
             )
         {
@@ -449,8 +484,8 @@ fn is_logout_type(typ: &str) -> bool {
 /// `at_hash` of `access_token`: base64url of the left half of its hash.
 /// OpenID Connect Core 1.0 section 3.1.3.6 fixes the hash to the one of the
 /// token's signature algorithm.
-fn token_hash(alg: SigningAlgorithm, access_token: &str) -> String {
-    let digest = aws_lc_rs::digest::digest(alg.token_hash(), access_token.as_bytes());
+fn token_hash(hash: &'static aws_lc_rs::digest::Algorithm, access_token: &str) -> String {
+    let digest = aws_lc_rs::digest::digest(hash, access_token.as_bytes());
     let bytes = digest.as_ref();
     URL_SAFE_NO_PAD.encode(&bytes[..bytes.len() / 2])
 }
@@ -515,7 +550,7 @@ mod tests {
         // OpenID Connect Core 1.0 Appendix A.3.
         assert_eq!(
             token_hash(
-                SigningAlgorithm::RS256,
+                SigningAlgorithm::RS256.token_hash().unwrap(),
                 "jHkWEdUXMU1BwAsC4vtUsZwnNvTIxEl0z9K3vx5KF0Y"
             ),
             "77QmUPtjPfzWtF2AnpK9RQ"

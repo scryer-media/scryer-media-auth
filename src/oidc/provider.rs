@@ -4,7 +4,6 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use jsonwebtoken::DecodingKey;
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -12,7 +11,7 @@ use crate::client::{self, ClientConfig};
 use crate::error::{Endpoint, Error};
 use crate::http::{HttpTransport, get, parse_client_url};
 use crate::oidc::claims::{GroupsClaim, GroupsClaimName, VerifiedIdentity};
-use crate::oidc::keys::{JWKS_LIMIT, KeySet, SigningAlgorithm};
+use crate::oidc::keys::{JWKS_LIMIT, KeySet, PublicKey, SigningAlgorithm};
 use crate::oidc::metadata::{self, DISCOVERY_LIMIT, ProviderMetadata};
 use crate::oidc::token::{self, BackChannelLogout, IdTokenClaims, IdTokenExpectations};
 use crate::pkce::RandomSource;
@@ -418,8 +417,8 @@ impl OidcProvider {
 
     /// Verifies an ID token: allowed algorithm, signature against the
     /// provider's keys, issuer, audience, `azp`, expiry, `iat`, `nbf`,
-    /// nonce, `at_hash` when present, and `auth_time` when `max_age` or an
-    /// earliest sign-in time was asked for.
+    /// nonce, `at_hash` when present (not under ML-DSA-65), and `auth_time`
+    /// when `max_age` or an earliest sign-in time was asked for.
     pub async fn verify_id_token(
         &self,
         http: &dyn HttpTransport,
@@ -568,7 +567,7 @@ impl OidcProvider {
         kid: Option<&str>,
         alg: SigningAlgorithm,
         now: SystemTime,
-    ) -> Result<Vec<DecodingKey>, Error> {
+    ) -> Result<Vec<PublicKey>, Error> {
         let now = unix(now);
         let jwks_uri = &metadata.jwks_uri;
         let mut cache = self.keys.lock().await;

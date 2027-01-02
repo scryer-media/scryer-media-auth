@@ -1,5 +1,6 @@
 //! Signing algorithms and the provider's key set (JWKS).
 
+use aws_lc_rs::signature::{ML_DSA_65, ParsedPublicKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::DecodingKey;
@@ -12,6 +13,8 @@ pub const JWKS_LIMIT: usize = 256 * 1024;
 const MAX_KEYS: usize = 100;
 /// The smallest RSA modulus accepted (RFC 7518 section 3.3).
 const MIN_RSA_MODULUS_BITS: usize = 2048;
+/// The length of an ML-DSA-65 public key (FIPS 204 table 2).
+const ML_DSA_65_PUBLIC_KEY_LEN: usize = 1952;
 
 /// The asymmetric algorithms an ID token or logout token may be signed
 /// with. `none` and every HMAC algorithm are absent on purpose: an HMAC
@@ -27,10 +30,12 @@ pub enum SigningAlgorithm {
     ES256,
     ES384,
     EdDSA,
+    /// ML-DSA-65 (FIPS 204), as RFC 9964 uses it in JOSE.
+    MlDsa65,
 }
 
 impl SigningAlgorithm {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::RS256,
         Self::RS384,
         Self::RS512,
@@ -40,6 +45,7 @@ impl SigningAlgorithm {
         Self::ES256,
         Self::ES384,
         Self::EdDSA,
+        Self::MlDsa65,
     ];
 
     /// The algorithm a JOSE `alg` value names, if it is an allowed one.
@@ -58,12 +64,15 @@ impl SigningAlgorithm {
             Self::ES256 => "ES256",
             Self::ES384 => "ES384",
             Self::EdDSA => "EdDSA",
+            Self::MlDsa65 => "ML-DSA-65",
         }
     }
 
-    pub(crate) fn jwt(self) -> jsonwebtoken::Algorithm {
+    /// The `jsonwebtoken` name of the algorithm, or `None` for ML-DSA-65,
+    /// which that crate does not have.
+    pub(crate) fn jwt(self) -> Option<jsonwebtoken::Algorithm> {
         use jsonwebtoken::Algorithm as A;
-        match self {
+        Some(match self {
             Self::RS256 => A::RS256,
             Self::RS384 => A::RS384,
             Self::RS512 => A::RS512,
@@ -73,7 +82,8 @@ impl SigningAlgorithm {
             Self::ES256 => A::ES256,
             Self::ES384 => A::ES384,
             Self::EdDSA => A::EdDSA,
-        }
+            Self::MlDsa65 => return None,
+        })
     }
 
     fn key_kind(self) -> KeyKind {
@@ -84,18 +94,21 @@ impl SigningAlgorithm {
             Self::ES256 => KeyKind::EcP256,
             Self::ES384 => KeyKind::EcP384,
             Self::EdDSA => KeyKind::Ed25519,
+            Self::MlDsa65 => KeyKind::MlDsa65,
         }
     }
 
     /// The hash behind `at_hash` (OpenID Connect Core 3.1.3.6): the one the
-    /// signature uses. Ed25519 signs with SHA-512.
-    pub(crate) fn token_hash(self) -> &'static aws_lc_rs::digest::Algorithm {
+    /// signature uses. Ed25519 signs with SHA-512. `None` for ML-DSA-65: no
+    /// specification names a hash for it.
+    pub(crate) fn token_hash(self) -> Option<&'static aws_lc_rs::digest::Algorithm> {
         use aws_lc_rs::digest::{SHA256, SHA384, SHA512};
-        match self {
+        Some(match self {
             Self::RS256 | Self::PS256 | Self::ES256 => &SHA256,
             Self::RS384 | Self::PS384 | Self::ES384 => &SHA384,
             Self::RS512 | Self::PS512 | Self::EdDSA => &SHA512,
-        }
+            Self::MlDsa65 => return None,
+        })
     }
 }
 
@@ -105,6 +118,15 @@ enum KeyKind {
     EcP256,
     EcP384,
     Ed25519,
+    MlDsa65,
+}
+
+/// A public key in the form its signature check takes.
+#[derive(Clone)]
+pub(crate) enum PublicKey {
+    /// For the algorithms `jsonwebtoken` checks.
+    Jwt(DecodingKey),
+    MlDsa65(ParsedPublicKey),
 }
 
 #[derive(Clone)]
@@ -112,7 +134,7 @@ struct VerificationKey {
     kid: Option<String>,
     alg: Option<SigningAlgorithm>,
     kind: KeyKind,
-    key: DecodingKey,
+    key: PublicKey,
 }
 
 /// The usable signing keys of one fetched key set.
@@ -157,7 +179,7 @@ impl KeySet {
     /// against: every compatible key with that `kid`, since a provider can
     /// publish several under one id. Without a `kid`, only a set with
     /// exactly one compatible key answers.
-    pub(crate) fn candidates(&self, kid: Option<&str>, alg: SigningAlgorithm) -> Vec<DecodingKey> {
+    pub(crate) fn candidates(&self, kid: Option<&str>, alg: SigningAlgorithm) -> Vec<PublicKey> {
         let compatible: Vec<&VerificationKey> = self
             .keys
             .iter()
@@ -208,7 +230,7 @@ fn parse_key(value: &serde_json::Value) -> Option<VerificationKey> {
             }
             (
                 KeyKind::Rsa,
-                DecodingKey::from_rsa_components(n, text("e")?).ok()?,
+                PublicKey::Jwt(DecodingKey::from_rsa_components(n, text("e")?).ok()?),
             )
         }
         "EC" => {
@@ -223,7 +245,10 @@ fn parse_key(value: &serde_json::Value) -> Option<VerificationKey> {
             {
                 return None;
             }
-            (kind, DecodingKey::from_ec_components(x, y).ok()?)
+            (
+                kind,
+                PublicKey::Jwt(DecodingKey::from_ec_components(x, y).ok()?),
+            )
         }
         "OKP" => {
             if text("crv")? != "Ed25519" {
@@ -233,7 +258,25 @@ fn parse_key(value: &serde_json::Value) -> Option<VerificationKey> {
             if URL_SAFE_NO_PAD.decode(x).ok()?.len() != 32 {
                 return None;
             }
-            (KeyKind::Ed25519, DecodingKey::from_ed_components(x).ok()?)
+            (
+                KeyKind::Ed25519,
+                PublicKey::Jwt(DecodingKey::from_ed_components(x).ok()?),
+            )
+        }
+        // RFC 9964: the key type does not say which algorithm the key is
+        // for, so `alg` is required.
+        "AKP" => {
+            if alg != Some(SigningAlgorithm::MlDsa65) {
+                return None;
+            }
+            let public = URL_SAFE_NO_PAD.decode(text("pub")?).ok()?;
+            if public.len() != ML_DSA_65_PUBLIC_KEY_LEN {
+                return None;
+            }
+            (
+                KeyKind::MlDsa65,
+                PublicKey::MlDsa65(ParsedPublicKey::new(&ML_DSA_65, public).ok()?),
+            )
         }
         // Symmetric ("oct") and unknown key types are never used.
         _ => return None,
